@@ -192,6 +192,20 @@ upl build-from-json samples/create_rest_api.txt params.json
 upl build-from-json samples/create_a_plan.txt samples_json_inputs/create_a_plan.json
 ```
 
+The parameter values can also come from **stdin** (pass `-` instead of a file) or
+**inline** with `--params-json`, which is convenient when another program drives `upl`:
+
+```bash
+# from stdin
+cat params.json | upl build-from-json create_rest_api -
+
+# inline
+upl build-from-json create_rest_api --params-json '{"api_name": "Blog API", "language": "ruby"}'
+```
+
+Exit codes: `0` rendered, `1` usage or I/O error (unknown prompt, unreadable JSON file),
+`2` invalid prompt or invalid parameter values (the message on stderr names the parameter).
+
 The JSON file must be an object whose keys are parameter names (matched
 case-insensitively). A `null` value for a key means "use the default".
 
@@ -238,6 +252,30 @@ If what you want is a voice response from llm, check [vtmate](https://www.github
 upl > prompt.txt
 vtmate -i prompt.txt
 ```
+
+## Describe a prompt
+
+`upl describe` prints a prompt's metadata and its parameter declarations without building
+it. The default output is a short listing; `--json` emits a single JSON document meant for
+programs that embed `upl` (to render a parameter form, or to type-check values before calling
+`build-from-json`).
+
+```bash
+upl describe create_rest_api
+upl describe samples/create_rest_api.txt --json
+```
+
+The JSON document contains:
+
+| Field | Content |
+|---|---|
+| `name`, `title`, `desc`, `source` | metadata fields (§2.1) |
+| `sha256` | sha256 of the prompt file content |
+| `params` | declarations in declaration order: `name`, `type`, `etype` (built-in type or `object_shape` name), `type_ref`, `desc`, `def` (JSON mapping as accepted by `build-from-json`), `opts`, `label`, `exclude_condition` (RFC §5 syntax), `ofields` (recursive) |
+| `collectible` | top-level params that are collected at build time (everything except `object_shape`) |
+| `body_refs` | uppercase root variables referenced in the body but not declared in `params`; their values must be supplied at render time |
+
+Exit codes are the same as for `build-from-json`.
 
 ## Build History
 
@@ -382,7 +420,8 @@ upl pull a_user/my_nice_prompt
 ```
   init             Create a new UPL prompt from the skeleton in the editor.
   build (alias: b) Browse a prompt library or build a single prompt file.
-  build-from-json   Build a prompt from a JSON file of parameter values (validated, non-interactive).
+  build-from-json   Build a prompt from JSON parameter values: a file, `-` for stdin, or --params-json (validated, non-interactive).
+  describe          Print a prompt's metadata and parameter declarations (--json for machine-readable output).
   login            Log in to the configured repository (stores a session token).
   push             Push a local prompt to the repository (uses its `name` as name).
   pull             Pull a prompt from the repository into ~/.upl/prompts.
@@ -395,6 +434,8 @@ upl pull a_user/my_nice_prompt
 
 Options:
   --no-input        Skip interactive prompts and render using declared defaults.
+  --params-json     Inline JSON object of parameter values (build-from-json).
+  --json            Machine-readable JSON output (describe).
   --no-history, -nh Disable build history tracking for this session.
   --user, -u        Provide a username non-interactively (login, register_user).
   --password, -p    Provide a password non-interactively (login, register_user).

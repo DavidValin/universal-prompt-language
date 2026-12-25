@@ -35,7 +35,9 @@ fn usage(prog: &str) {
     eprintln!("Usage:");
     eprintln!("  {prog} [build|b] [<folder> | <prompt.upl|txt>] [--no-history|-nh]");
     eprintln!("  {prog} [build|b] --no-input <prompt.upl|txt>");
-    eprintln!("  {prog} build-from-json <prompt_name|prompt_file.txt> <params_values.json>");
+    eprintln!("  {prog} build-from-json <prompt_name|prompt_file.txt> <params_values.json | ->");
+    eprintln!("  {prog} build-from-json <prompt_name|prompt_file.txt> --params-json '<json>'");
+    eprintln!("  {prog} describe <prompt_name|prompt_file.txt> [--json]");
     eprintln!("  {prog} init");
     eprintln!("  {prog} login");
     eprintln!("  {prog} push <prompt.upl|txt> [--visibility public|private]");
@@ -49,7 +51,8 @@ fn usage(prog: &str) {
     eprintln!();
     eprintln!("Commands:");
     eprintln!("  build (alias: b)  Browse a prompt library or build a single prompt file.");
-    eprintln!("  build-from-json   Build a prompt from a JSON file of parameter values (non-interactive, validated).");
+    eprintln!("  build-from-json   Build a prompt from JSON parameter values: a file, '-' for stdin, or --params-json (non-interactive, validated).");
+    eprintln!("  describe          Print a prompt's metadata and parameter declarations (--json for machine-readable output).");
     eprintln!("  init              Create a new UPL prompt from the skeleton in the editor.");
     eprintln!("  login             Log in to the configured repository (stores a session token).");
     eprintln!("  push             Push a local prompt to the repository (uses its `name` as name).");
@@ -68,6 +71,8 @@ fn usage(prog: &str) {
     eprintln!();
     eprintln!("Options:");
     eprintln!("  --no-input        Skip the interactive prompts and render using the declared `def:` defaults.");
+    eprintln!("  --params-json     Inline JSON object of parameter values (build-from-json).");
+    eprintln!("  --json            Machine-readable JSON output (describe).");
     eprintln!("  --no-history, -nh Disable build history tracking for this session (history is enabled by default).");
     eprintln!("  --user, -u        Provide a username non-interactively (login, register_user).");
     eprintln!("  --password, -p    Provide a password non-interactively (login, register_user).");
@@ -235,39 +240,236 @@ fn resolve_prompt_path(spec: &str) -> Result<String, Box<dyn std::error::Error>>
     .into())
 }
 
-/// `upl build-from-json <prompt_name|prompt_file.txt> <params_values.json>`
+/// Error carrying a specific process exit code.
+///
+/// Non-interactive commands meant to be driven by other programs
+/// (`build-from-json`, `describe`) distinguish between usage/IO failures
+/// (exit 1) and prompt/parameter validation failures (exit 2) so callers can
+/// tell "the prompt or its parameters are wrong" from "upl could not run".
+#[derive(Debug)]
+struct ExitError {
+    code: u8,
+    message: String,
+}
+
+impl std::fmt::Display for ExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ExitError {}
+
+/// Exit code 2: invalid prompt or invalid parameter values.
+fn validation_error(e: impl std::fmt::Display) -> Box<dyn std::error::Error> {
+    Box::new(ExitError {
+        code: 2,
+        message: e.to_string(),
+    })
+}
+
+/// Read a whole stream (used for `-` = stdin).
+fn read_stdin() -> Result<String, Box<dyn std::error::Error>> {
+    let mut s = String::new();
+    std::io::stdin().read_to_string(&mut s)?;
+    Ok(s)
+}
+
+/// Load and validate a prompt given a name or file path. Parse and
+/// name/extension errors map to exit code 2.
+fn load_prompt(
+    spec: &str,
+) -> Result<(universal_prompt_language::upl::parser::Prompt, String), Box<dyn std::error::Error>> {
+    let prompt_file_path = resolve_prompt_path(spec)?;
+    let content = read_file(&prompt_file_path)?;
+    let prompt = PromptParser::parse(&content).map_err(validation_error)?;
+    validate_prompt_file(&prompt, Path::new(&prompt_file_path)).map_err(validation_error)?;
+    Ok((prompt, content))
+}
+
+/// `upl build-from-json <prompt_name|prompt_file.txt> <params_values.json | ->`
+/// `upl build-from-json <prompt_name|prompt_file.txt> --params-json '<json>'`
 ///
 /// Loads a UPL prompt (by name from `~/.upl/prompts/` or by file path),
-/// reads a JSON file of parameter values, validates them against the
-/// prompt's declared parameter definitions, and renders the final prompt
-/// to stdout. Missing parameters fall back to declared `def:` defaults.
+/// reads a JSON document of parameter values (from a file, from stdin when
+/// the argument is `-`, or inline with `--params-json`), validates them
+/// against the prompt's declared parameter definitions, and renders the
+/// final prompt to stdout. Missing parameters fall back to declared `def:`
+/// defaults.
+///
+/// Exit codes: 0 rendered; 1 usage or I/O error; 2 invalid prompt or
+/// parameter values.
 fn run_build_from_json(args: &[String], prog: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if args.len() != 2 {
-        usage(prog);
-        return Err(
-            "usage: upl build-from-json <prompt_name|prompt_file.txt> <params_values.json>".into(),
-        );
+    const USAGE: &str = "usage: upl build-from-json <prompt_name|prompt_file.txt> <params_values.json | -> | --params-json '<json>'";
+
+    let mut prompt_spec: Option<&str> = None;
+    let mut json_source: Option<JsonSource<'_>> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                usage(prog);
+                return Ok(());
+            }
+            "--params-json" => {
+                let inline = args
+                    .get(i + 1)
+                    .ok_or_else(|| -> Box<dyn std::error::Error> { "missing value after --params-json".into() })?;
+                if json_source.is_some() {
+                    usage(prog);
+                    return Err(USAGE.into());
+                }
+                json_source = Some(JsonSource::Inline(inline));
+                i += 2;
+            }
+            other => {
+                if prompt_spec.is_none() {
+                    prompt_spec = Some(other);
+                } else if json_source.is_none() {
+                    json_source = Some(if other == "-" {
+                        JsonSource::Stdin
+                    } else {
+                        JsonSource::File(other)
+                    });
+                } else {
+                    usage(prog);
+                    return Err(USAGE.into());
+                }
+                i += 1;
+            }
+        }
     }
 
-    let prompt_spec = &args[0];
-    let json_path = &args[1];
+    let (prompt_spec, json_source) = match (prompt_spec, json_source) {
+        (Some(p), Some(j)) => (p, j),
+        _ => {
+            usage(prog);
+            return Err(USAGE.into());
+        }
+    };
 
-    let prompt_file_path = resolve_prompt_path(prompt_spec)?;
+    let (prompt, _content) = load_prompt(prompt_spec)?;
 
-    let content = read_file(&prompt_file_path)?;
-    let prompt = PromptParser::parse(&content)?;
-    validate_prompt_file(&prompt, Path::new(&prompt_file_path))
-        .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
-
-    let json_content = read_file(json_path)?;
+    let json_content = match json_source {
+        JsonSource::File(path) => read_file(path)?,
+        JsonSource::Stdin => read_stdin()?,
+        JsonSource::Inline(s) => s.to_string(),
+    };
 
     let builder = PromptBuilder::new(prompt);
     let rendered = builder
         .build_from_json(&json_content)
-        .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+        .map_err(validation_error)?;
 
     emit_prompt(&rendered);
     Ok(())
+}
+
+enum JsonSource<'a> {
+    File(&'a str),
+    Stdin,
+    Inline(&'a str),
+}
+
+/// `upl describe <prompt_name|prompt_file.txt> [--json]`
+///
+/// Prints the prompt's metadata and parameter declarations. With `--json`
+/// the output is a single JSON document (see `upl::describe`), intended for
+/// programs that embed `upl`; without it a short human-readable listing is
+/// printed. No TUI is involved. Exit codes as for `build-from-json`.
+fn run_describe(args: &[String], prog: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut as_json = false;
+    let mut spec: Option<&str> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                usage(prog);
+                return Ok(());
+            }
+            "--json" => as_json = true,
+            other if spec.is_none() => spec = Some(other),
+            _ => {
+                usage(prog);
+                return Err("usage: upl describe <prompt_name|prompt_file.txt> [--json]".into());
+            }
+        }
+    }
+    let spec = match spec {
+        Some(s) => s,
+        None => {
+            usage(prog);
+            return Err("usage: upl describe <prompt_name|prompt_file.txt> [--json]".into());
+        }
+    };
+
+    let (prompt, content) = load_prompt(spec)?;
+    let description = universal_prompt_language::upl::describe::describe(&prompt, &content);
+
+    let mut out = std::io::stdout();
+    if as_json {
+        let text = serde_json::to_string_pretty(&description)?;
+        out.write_all(text.as_bytes())?;
+        out.write_all(b"\n")?;
+    } else {
+        let mut text = String::new();
+        text.push_str(&format!("name:   {}\n", description.name));
+        if let Some(t) = &description.title {
+            text.push_str(&format!("title:  {}\n", t));
+        }
+        if let Some(d) = &description.desc {
+            text.push_str(&format!("desc:   {}\n", d));
+        }
+        if let Some(s) = &description.source {
+            text.push_str(&format!("source: {}\n", s));
+        }
+        text.push_str(&format!("sha256: {}\n", description.sha256));
+        text.push_str("params:\n");
+        describe_params_text(&description.params, 1, &mut text);
+        if !description.body_refs.is_empty() {
+            text.push_str(&format!(
+                "body references not declared in params: {}\n",
+                description.body_refs.join(", ")
+            ));
+        }
+        out.write_all(text.as_bytes())?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn describe_params_text(
+    params: &[universal_prompt_language::upl::describe::ParamDescription],
+    depth: usize,
+    out: &mut String,
+) {
+    let indent = "  ".repeat(depth);
+    for p in params {
+        let mut line = format!("{indent}{}: {}", p.name, p.r#type);
+        if let Some(e) = &p.etype {
+            line.push_str(&format!(" of {e}"));
+        }
+        if let Some(r) = &p.type_ref {
+            line.push_str(&format!(" ({r})"));
+        }
+        if let Some(d) = &p.def {
+            line.push_str(&format!(" = {d}"));
+        }
+        if let Some(opts) = &p.opts {
+            let rendered: Vec<String> = opts.iter().map(|o| o.to_string()).collect();
+            line.push_str(&format!(" opts [{}]", rendered.join(", ")));
+        }
+        if let Some(c) = &p.exclude_condition {
+            line.push_str(&format!(" hidden when ({c})"));
+        }
+        if let Some(d) = &p.desc {
+            line.push_str(&format!("  # {d}"));
+        }
+        line.push('\n');
+        out.push_str(&line);
+        if let Some(fields) = &p.ofields {
+            describe_params_text(fields, depth + 1, out);
+        }
+    }
 }
 
 fn run_login(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -556,6 +758,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     match args[1].as_str() {
         "build" | "b" => run_build(&args[2..], prog),
         "build-from-json" => run_build_from_json(&args[2..], prog),
+        "describe" => run_describe(&args[2..], prog),
         "--no-history" | "-nh" => run_build(&args[1..], prog),
         "init" => run_init(),
         "login" => run_login(&args[2..]),
@@ -583,7 +786,8 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("Error: {e}");
-            ExitCode::from(1)
+            let code = e.downcast_ref::<ExitError>().map(|x| x.code).unwrap_or(1);
+            ExitCode::from(code)
         }
     }
 }
